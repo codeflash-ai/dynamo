@@ -11,7 +11,6 @@ from contextlib import contextmanager
 from multiprocessing.context import SpawnProcess
 
 import pytest
-from kr8s.objects import Pod
 
 from tests.fault_tolerance.deploy.client_factory import get_client_function
 from tests.fault_tolerance.deploy.parse_factory import parse_test_results
@@ -22,7 +21,6 @@ from tests.fault_tolerance.deploy.scenarios import (
     Failure,
     Load,
     Scenario,
-    TokenOverflowFailure,
     scenarios,
 )
 from tests.utils.managed_deployment import DeploymentSpec, ManagedDeployment
@@ -228,51 +226,10 @@ async def _inject_failures(
     for failure in failures:
         time.sleep(failure.time)
 
-        # Handle TokenOverflowFailure differently - it's a client-side injection
-        if isinstance(failure, TokenOverflowFailure):
-            # The actual overflow is handled by the client configuration
-            # which uses the input_token_length from the Load config
-            # This is just logging for visibility
-            continue
-
-        service_pod_dict = deployment.get_pods(failure.service_names)
-        pods: list[Pod] = []
-        for service_name in failure.service_names:
-            pods.extend(service_pod_dict[service_name])
-
-        if not pods:
-            logger.warning(f"No pods found for {failure.service_names}")
-            continue
-
         logger.info(f"Injecting failure for: {failure}")
 
-        if failure.command == "rolling_upgrade":
-            await deployment.trigger_rolling_upgrade(failure.service_names)
-
-            # Need to wait for the deployment to be unready so we know the rolling upgrade has started
-            await deployment.wait_for_unready(timeout=60, log_interval=10)
-        else:
-            for service_name, pods in service_pod_dict.items():
-                for pod in pods:
-                    if failure.command == "delete_pod":
-                        deployment.get_pod_manifest_logs_metrics(
-                            service_name, pod, ".before_delete"
-                        )
-                        pod.delete(force=True)  # force means no graceful termination
-                    else:
-                        processes = deployment.get_processes(pod)
-                        for process in processes:
-                            if failure.command in process.command:
-                                logger.info(
-                                    f"Terminating {failure.service_names} Pid {process.pid} Command {process.command}"
-                                )
-                                process.kill(failure.signal)
-
-        # Wait until DGD is ready (this means the rolling upgrade is complete)
-        if failure.end_condition == "dgd_ready":
-            logger.info("Waiting for DGD to be ready")
-            await deployment._wait_for_ready(timeout=1800)  # 30 minute timeout
-            logger.info("DGD is ready")
+        # Execute the failure using the polymorphic execute method
+        await failure.execute(deployment, logger)
 
 
 global_result_list = []
