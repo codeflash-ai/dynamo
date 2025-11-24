@@ -228,7 +228,6 @@ async def _inject_failures(
 
         logger.info(f"Injecting failure for: {failure}")
 
-        # Execute the failure using the polymorphic execute method
         await failure.execute(deployment, logger)
 
 
