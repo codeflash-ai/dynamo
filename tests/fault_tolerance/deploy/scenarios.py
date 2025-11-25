@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import logging
 import re
-import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -188,7 +188,7 @@ class RollingUpgradeFailure(Failure):
 
         await deployment._wait_for_ready(timeout=1800)  # 30 minute timeout
 
-        time.sleep(
+        await asyncio.sleep(
             self.time
         )  # have some requests processed after the rolling upgrade has completed
 
