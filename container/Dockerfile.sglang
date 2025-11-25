@@ -1,6 +1,26 @@
 # syntax=docker/dockerfile:1.10.0
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Throughout this file, we make certain paths group-writable because this allows
+# both the dynamo user (UID 1000) and Dev Container users (UID != 1000) to work
+# properly without needing slow chown -R operations (which can add 2-10 extra
+# minutes).
+#
+# HOW WE ACHIEVE GROUP-WRITABLE PERMISSIONS:
+# 1. umask 002 wrapper      - RUN commands create group-writable files (775/664)
+# 2. COPY --chmod=775       - Sets permissions on copied children (not destination)
+# 3. chmod g+w (no -R)      - Fixes destination dirs only (milliseconds vs minutes)
+#
+# PATTERN: COPY --chmod=775 <path>; chmod g+w <path>
+# We use this pattern because COPY --chmod=775 sets permissions on all children
+# (files and subdirectories) but NOT on the destination directory itself. The
+# subsequent non-recursive chmod g+w fixes just the destination directory.
+#
+# PATHS THAT MUST BE GROUP-WRITABLE (for non-virtualenv containers):
+#   /workspace                - Users create/modify project files
+#   /home/dynamo              - Users create config/cache files
+#   /home/dynamo/.local       - SGLang uses $HOME/.local/lib/python3.10/site-packages for pip install
 
 ARG CUDA_VERSION=12.9.1
 
@@ -59,6 +79,13 @@ ARG SCCACHE_BUCKET
 ARG SCCACHE_REGION
 ARG CARGO_BUILD_JOBS
 ARG CUDA_VERSION
+
+# Set umask 002 for all subsequent RUN commands to create group-writable files
+RUN printf '#!/bin/bash\numask 002\nexec bash "$@"\n' > /tmp/umask-wrapper.sh && \
+    chmod +x /tmp/umask-wrapper.sh
+
+# Use wrapper shell that sets umask 002 for all subsequent RUN commands
+SHELL ["/tmp/umask-wrapper.sh", "-c"]
 
 # Set all environment variables
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -192,7 +219,17 @@ RUN userdel -r ubuntu > /dev/null 2>&1 || true \
     && [ `id -u dynamo` -eq 1000 ] \
     && mkdir -p /workspace /home/dynamo/.cache /opt/dynamo \
     && chown -R dynamo: /sgl-workspace /workspace /home/dynamo /opt/dynamo \
-    && chmod -R g+w /sgl-workspace /workspace /home/dynamo/.cache /opt/dynamo
+    && chmod -R g+w /workspace /home/dynamo /opt/dynamo
+    # NOTE: Most directories are created with group-writable permissions via umask 002 wrapper.
+    # /sgl-workspace is NOT made group-writable as it's read-only framework code.
+    # We explicitly set permissions here for directories that may have been created
+    # before the umask wrapper was in place, and for dotfiles created by useradd -m.
+
+# Copy rust installation from dynamo_base to avoid duplication efforts
+# Pattern: COPY --chmod=775 ...; chmod g+w ... because COPY --chmod only affects children, not the destination
+COPY --from=dynamo_base --chown=dynamo:root --chmod=775 /usr/local/rustup /usr/local/rustup
+COPY --from=dynamo_base --chown=dynamo:root --chmod=775 /usr/local/cargo /usr/local/cargo
+RUN chmod g+w /usr/local/rustup /usr/local/cargo
 
 USER dynamo
 ENV HOME=/home/dynamo
@@ -274,10 +311,6 @@ RUN --mount=type=secret,id=aws-key-id,env=AWS_ACCESS_KEY_ID \
     cd /sgl-workspace/DeepEP && \
     NVSHMEM_DIR=${NVSHMEM_DIR} TORCH_CUDA_ARCH_LIST="9.0;10.0" pip install --no-build-isolation .
 
-# Copy rust installation from dynamo_base to avoid duplication efforts
-COPY --from=dynamo_base /usr/local/rustup /usr/local/rustup
-COPY --from=dynamo_base /usr/local/cargo /usr/local/cargo
-
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     CARGO_TARGET_DIR=/workspace/target \
@@ -308,6 +341,10 @@ RUN python3 -m pip install --no-cache-dir \
 # - Ready-to-run inference server environment
 #
 FROM framework AS runtime
+
+# Copy umask wrapper from framework stage and re-establish SHELL directive
+COPY --from=framework /tmp/umask-wrapper.sh /tmp/umask-wrapper.sh
+SHELL ["/tmp/umask-wrapper.sh", "-c"]
 
 WORKDIR /workspace
 
@@ -341,8 +378,8 @@ COPY --from=dynamo_base $NIXL_PREFIX $NIXL_PREFIX
 ENV PATH=/usr/local/bin/etcd/:/usr/local/cuda/nvvm/bin:${HOME}/.local/bin:$PATH
 
 # Install Dynamo wheels from dynamo_base wheelhouse
-COPY --chown=dynamo: benchmarks/ /opt/dynamo/benchmarks/
-COPY --chown=dynamo: --from=dynamo_base /opt/dynamo/wheelhouse/ /opt/dynamo/wheelhouse/
+COPY --chmod=775 --chown=dynamo: benchmarks/ /opt/dynamo/benchmarks/
+COPY --chmod=775 --chown=dynamo: --from=dynamo_base /opt/dynamo/wheelhouse/ /opt/dynamo/wheelhouse/
 RUN python3 -m pip install \
     /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl \
     /opt/dynamo/wheelhouse/ai_dynamo*any.whl \
@@ -351,6 +388,7 @@ RUN python3 -m pip install \
     && python3 -m pip install --no-cache . \
     && cd - \
     && rm -rf /opt/dynamo/benchmarks
+RUN chmod g+w /opt/dynamo/wheelhouse
 
 # Install common and test dependencies
 RUN --mount=type=bind,source=./container/deps/requirements.txt,target=/tmp/requirements.txt \
@@ -361,7 +399,7 @@ RUN --mount=type=bind,source=./container/deps/requirements.txt,target=/tmp/requi
         --requirement /tmp/requirements.test.txt
 
 ## Copy attribution files and launch banner with correct ownership
-COPY --chown=dynamo: ATTRIBUTION* LICENSE /workspace/
+COPY --chmod=664 --chown=dynamo: ATTRIBUTION* LICENSE /workspace/
 
 # Setup launch banner in common directory accessible to all users
 RUN --mount=type=bind,source=./container/launch_message/runtime.txt,target=/opt/dynamo/launch_message.txt \
@@ -376,12 +414,14 @@ RUN chmod 755 /opt/dynamo/.launch_screen && \
 USER dynamo
 
 # Copy tests, benchmarks, deploy and components for CI with correct ownership
-COPY --chown=dynamo: tests /workspace/tests
-COPY --chown=dynamo: examples /workspace/examples
-COPY --chown=dynamo: benchmarks /workspace/benchmarks
-COPY --chown=dynamo: deploy /workspace/deploy
-COPY --chown=dynamo: components/ /workspace/components/
-COPY --chown=dynamo: recipes/ /workspace/recipes/
+# Pattern: COPY --chmod=775 ...; chmod g+w ... because COPY --chmod only affects children, not the destination
+COPY --chmod=775 --chown=dynamo: tests /workspace/tests
+COPY --chmod=775 --chown=dynamo: examples /workspace/examples
+COPY --chmod=775 --chown=dynamo: benchmarks /workspace/benchmarks
+COPY --chmod=775 --chown=dynamo: deploy /workspace/deploy
+COPY --chmod=775 --chown=dynamo: components/ /workspace/components/
+COPY --chmod=775 --chown=dynamo: recipes/ /workspace/recipes/
+RUN chmod g+w /workspace/*
 
 ENTRYPOINT ["/opt/nvidia/nvidia_entrypoint.sh"]
 CMD []

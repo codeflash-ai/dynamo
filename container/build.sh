@@ -119,6 +119,7 @@ NIXL_UCX_REF=v1.19.0
 NIXL_UCX_EFA_REF=9d2b88a1f67faf9876f267658bd077b379b8bb76
 
 NO_CACHE=""
+NO_LATEST=""
 
 # sccache configuration for S3
 USE_SCCACHE=""
@@ -213,9 +214,9 @@ get_options() {
                 missing_requirement "$1"
             fi
             ;;
-        --dev-image)
+        --runtime-image)
             if [ "$2" ]; then
-                DEV_IMAGE_INPUT=$2
+                RUNTIME_IMAGE_INPUT=$2
                 shift
             else
                 missing_requirement "$1"
@@ -264,6 +265,9 @@ get_options() {
             ;;
         --no-cache)
             NO_CACHE=" --no-cache"
+            ;;
+        --no-tag-latest)
+            NO_LATEST="true"
             ;;
         --cache-from)
             if [ "$2" ]; then
@@ -338,19 +342,19 @@ get_options() {
     done
 
     # Validate argument combinations
-    if [[ -n "${DEV_IMAGE_INPUT:-}" && -n "${BASE_IMAGE:-}" ]]; then
-        error "ERROR: --dev-image cannot be used with --base-image. Use --dev-image to build from existing images or --base-image to build new images."
+    if [[ -n "${RUNTIME_IMAGE_INPUT:-}" && -n "${BASE_IMAGE:-}" ]]; then
+        error "ERROR: --runtime-image cannot be used with --base-image. Use --runtime-image to build from existing images or --base-image to build new images."
     fi
 
-    # Validate that --target and --dev-image cannot be used together
-    if [[ -n "${DEV_IMAGE_INPUT:-}" && -n "${TARGET:-}" ]]; then
-        error "ERROR: --target cannot be used with --dev-image. Use --target to build from scratch or --dev-image to build from existing images."
+    # Validate that --target and --runtime-image cannot be used together
+    if [[ -n "${RUNTIME_IMAGE_INPUT:-}" && -n "${TARGET:-}" ]]; then
+        error "ERROR: --target cannot be used with --runtime-image. Use --target to build from scratch or --runtime-image to build from existing images."
     fi
 
     # Validate that --uid and --gid are only used with local-dev related options
     if [[ -n "${CUSTOM_UID:-}" || -n "${CUSTOM_GID:-}" ]]; then
-        if [[ -z "${DEV_IMAGE_INPUT:-}" && "${TARGET:-}" != "local-dev" ]]; then
-            error "ERROR: --uid and --gid can only be used with --dev-image or --target local-dev"
+        if [[ -z "${RUNTIME_IMAGE_INPUT:-}" && "${TARGET:-}" != "local-dev" ]]; then
+            error "ERROR: --uid and --gid can only be used with --runtime-image or --target local-dev"
         fi
     fi
 
@@ -452,10 +456,11 @@ show_help() {
     echo "  [--cache-from cache location to start from]"
     echo "  [--cache-to location where to cache the build output]"
     echo "  [--tag tag for image]"
-    echo "  [--dev-image dev image to build local-dev from]"
-    echo "  [--uid user ID for local-dev images (only with --dev-image or --target local-dev)]"
-    echo "  [--gid group ID for local-dev images (only with --dev-image or --target local-dev)]"
+    echo "  [--runtime-image runtime image to build local-dev from]"
+    echo "  [--uid user ID for local-dev images (only with --runtime-image or --target local-dev)]"
+    echo "  [--gid group ID for local-dev images (only with --runtime-image or --target local-dev)]"
     echo "  [--no-cache disable docker build cache]"
+    echo "  [--no-tag-latest do not tag the container as latest]"
     echo "  [--dry-run print docker commands without running]"
     echo "  [--build-context name=path to add build context]"
     echo "  [--release-build perform a release build]"
@@ -549,15 +554,29 @@ build_local_dev_with_header() {
     USER_UID=${CUSTOM_UID:-$(id -u)}
     USER_GID=${CUSTOM_GID:-$(id -g)}
 
-    # Set up dockerfile path
-    DOCKERFILE_LOCAL_DEV="${SOURCE_DIR}/Dockerfile.local_dev"
-
-    if [[ ! -f "$DOCKERFILE_LOCAL_DEV" ]]; then
-        echo "ERROR: Dockerfile.local_dev not found at: $DOCKERFILE_LOCAL_DEV"
+    # Set up dockerfile path based on framework
+    # Check if framework is supported
+    if [[ "${FRAMEWORK}" == "TRTLLM" || "${FRAMEWORK}" == "NONE" ]]; then
+        echo "ERROR: Local-dev build from runtime is not yet supported for ${FRAMEWORK} framework"
+        echo "TODO: Dockerfile.runtime2localdev needs to be implemented for ${FRAMEWORK}"
+        echo "Currently supported frameworks: VLLM, SGLANG"
         exit 1
     fi
 
-    echo "Building new local-dev image from: $dev_base_image"
+    # SGLANG uses novenv (system Python), VLLM uses venv
+    if [[ "${FRAMEWORK}" == "SGLANG" ]]; then
+        DOCKERFILE_LOCAL_DEV="${SOURCE_DIR}/Dockerfile.runtime2localdev_novenv"
+    else
+        # VLLM uses venv version
+        DOCKERFILE_LOCAL_DEV="${SOURCE_DIR}/Dockerfile.runtime2localdev_venv"
+    fi
+
+    if [[ ! -f "$DOCKERFILE_LOCAL_DEV" ]]; then
+        echo "ERROR: Dockerfile not found at: $DOCKERFILE_LOCAL_DEV"
+        exit 1
+    fi
+
+    echo "Building new local-dev image from runtime: $dev_base_image"
     echo "User 'dynamo' will have UID: $USER_UID, GID: $USER_GID"
 
     # Show the docker command being executed if not in dry-run mode
@@ -830,6 +849,11 @@ if [ -n "${TARGET}" ] && [ "${TARGET}" != "local-dev" ]; then
     LATEST_TAG="${LATEST_TAG}-${TARGET}"
 fi
 
+# Clear LATEST_TAG if --no-tag-latest flag is set
+if [ "$NO_LATEST" = "true" ]; then
+    LATEST_TAG=""
+fi
+
 show_image_options
 
 if [ -z "$RUN_PREFIX" ]; then
@@ -841,8 +865,11 @@ fi
 if [[ -z "${DEV_IMAGE_INPUT:-}" ]]; then
     # Follow 2-step build process for all frameworks
     if [[ $FRAMEWORK != "NONE" ]]; then
-        # Define base image tag before using it
-        DYNAMO_BASE_IMAGE="dynamo-base:${VERSION}"
+        # Framework-specific base image tag required because:
+        # 1. Parallel builds would overwrite shared base image
+        # 2. Frameworks use different Python versions (vLLM=3.12, SGLang=3.10)
+        # 3. Python wheel compatibility (cp310 wheels won't work with cp312)
+        DYNAMO_BASE_IMAGE="dynamo-base:${VERSION}-${FRAMEWORK,,}"
         # Start base image build
         echo "======================================"
         echo "Starting Build 1: Base Image"
@@ -859,29 +886,58 @@ if [[ -z "${DEV_IMAGE_INPUT:-}" ]]; then
     fi
 fi
 
-# Handle --dev-image option (build local-dev from existing dev image)
-if [[ -n "${DEV_IMAGE_INPUT:-}" ]]; then
-    # Validate that the dev image is not already a local-dev image
-    if [[ "$DEV_IMAGE_INPUT" == *"-local-dev" ]]; then
-        echo "ERROR: Cannot use local-dev image as dev image input: '$DEV_IMAGE_INPUT'"
+# Handle --runtime-image option (build local-dev from existing runtime image)
+if [[ -n "${RUNTIME_IMAGE_INPUT:-}" ]]; then
+    # Validate that the runtime image is not already a local-dev image
+    if [[ "$RUNTIME_IMAGE_INPUT" == *"-local-dev" ]]; then
+        echo "ERROR: Cannot use local-dev image as runtime image input: '$RUNTIME_IMAGE_INPUT'"
         exit 1
     fi
 
-    # Build tag arguments - always add -local-dev suffix for --dev-image
-    # Generate local-dev tag from input image
-    if [[ "$DEV_IMAGE_INPUT" == *:* ]]; then
-        LOCAL_DEV_TAG="--tag ${DEV_IMAGE_INPUT}-local-dev"
-    else
-        LOCAL_DEV_TAG="--tag ${DEV_IMAGE_INPUT}:latest-local-dev"
+    # Extract framework from runtime image name if not already set
+    if [[ -z "${FRAMEWORK:-}" ]]; then
+        if [[ "$RUNTIME_IMAGE_INPUT" == *"sglang"* ]]; then
+            FRAMEWORK="SGLANG"
+        elif [[ "$RUNTIME_IMAGE_INPUT" == *"vllm"* ]]; then
+            FRAMEWORK="VLLM"
+        elif [[ "$RUNTIME_IMAGE_INPUT" == *"trtllm"* ]]; then
+            FRAMEWORK="TRTLLM"
+        else
+            FRAMEWORK="NONE"
+        fi
     fi
 
-    build_local_dev_with_header "$DEV_IMAGE_INPUT" "$LOCAL_DEV_TAG" "Successfully built local-dev image: ${LOCAL_DEV_TAG#--tag }" "Building Local-Dev Image"
-elif [[ "${LOCAL_DEV_BUILD:-}" == "true" ]]; then
-    # Use the first tag name (TAG) if available, otherwise use latest
-    if [[ -n "$TAG" ]]; then
-        DEV_IMAGE=$(echo "$TAG" | sed 's/--tag //' | sed 's/-local-dev$//')
+    # Check if framework is supported for runtime-to-localdev conversion
+    if [[ "${FRAMEWORK}" == "TRTLLM" || "${FRAMEWORK}" == "NONE" ]]; then
+        echo "ERROR: --runtime-image is not yet supported for ${FRAMEWORK} framework"
+        echo "TODO: Dockerfile.runtime2localdev needs to be implemented for ${FRAMEWORK}"
+        echo "Currently supported frameworks: VLLM, SGLANG"
+        exit 1
+    fi
+
+    # Build tag arguments - always add -local-dev suffix for --runtime-image
+    # Generate local-dev tag from input image
+    if [[ "$RUNTIME_IMAGE_INPUT" == *:* ]]; then
+        LOCAL_DEV_TAG="--tag ${RUNTIME_IMAGE_INPUT}-local-dev"
     else
-        DEV_IMAGE="dynamo:latest-${FRAMEWORK,,}"
+        LOCAL_DEV_TAG="--tag ${RUNTIME_IMAGE_INPUT}:latest-local-dev"
+    fi
+
+    build_local_dev_with_header "$RUNTIME_IMAGE_INPUT" "$LOCAL_DEV_TAG" "Successfully built local-dev image: ${LOCAL_DEV_TAG#--tag }" "Building Local-Dev Image from Runtime"
+    exit 0  # Exit after building local-dev, don't continue to main build
+elif [[ "${LOCAL_DEV_BUILD:-}" == "true" ]]; then
+    # For local-dev builds, use runtime image as base
+    # Determine runtime image name based on target
+    if [[ -n "${TARGET}" && "${TARGET}" == "runtime" ]]; then
+        # If we just built runtime, use that
+        if [[ -n "$TAG" ]]; then
+            RUNTIME_IMAGE=$(echo "$TAG" | sed 's/--tag //' | sed 's/-local-dev$//')
+        else
+            RUNTIME_IMAGE="dynamo:latest-${FRAMEWORK,,}-runtime"
+        fi
+    else
+        # Default to using existing runtime image
+        RUNTIME_IMAGE="dynamo:latest-${FRAMEWORK,,}-runtime"
     fi
 
     # Build local-dev tags from existing tags
@@ -898,7 +954,7 @@ elif [[ "${LOCAL_DEV_BUILD:-}" == "true" ]]; then
         LOCAL_DEV_TAGS+=" --tag ${LATEST_TAG_NAME}-local-dev"
     fi
 
-    build_local_dev_with_header "$DEV_IMAGE" "$LOCAL_DEV_TAGS" "Successfully built local-dev images" "Starting Build 3: Local-Dev Image"
+    build_local_dev_with_header "$RUNTIME_IMAGE" "$LOCAL_DEV_TAGS" "Successfully built local-dev images" "Starting Build 3: Local-Dev Image from Runtime"
 fi
 
 
