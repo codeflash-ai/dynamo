@@ -4,6 +4,7 @@
 import asyncio
 import json
 import logging
+import os
 import random
 import string
 import time
@@ -37,6 +38,8 @@ class KVRouterProcess(ManagedProcess):
         namespace: str,
         store_backend: str = "etcd",
         enforce_disagg: bool = False,
+        nats_port: int = 4222,
+        etcd_port: int = 2379,
     ):
         command = [
             "python3",
@@ -57,8 +60,14 @@ class KVRouterProcess(ManagedProcess):
         if enforce_disagg:
             command.append("--enforce-disagg")
 
+        # Set environment variables for NATS and Etcd connections
+        env = os.environ.copy()
+        env["NATS_SERVER"] = f"nats://localhost:{nats_port}"
+        env["ETCD_ENDPOINTS"] = f"http://localhost:{etcd_port}"
+
         super().__init__(
             command=command,
+            env=env,
             timeout=60,
             display_output=True,
             health_check_ports=[frontend_port],
@@ -304,12 +313,15 @@ def get_runtime(store_backend="etcd", request_plane="nats"):
     return DistributedRuntime(loop, store_backend, request_plane)
 
 
-async def check_nats_consumers(namespace: str, expected_count: Optional[int] = None):
+async def check_nats_consumers(
+    namespace: str, expected_count: Optional[int] = None, nats_port: int = 4222
+):
     """Check NATS consumers for the KV events stream.
 
     Args:
         namespace: The namespace to check consumers for
         expected_count: Optional expected number of consumers. If provided, asserts if count doesn't match.
+        nats_port: NATS port. Defaults to 4222.
 
     Returns:
         List of consumer names
@@ -319,7 +331,7 @@ async def check_nats_consumers(namespace: str, expected_count: Optional[int] = N
     stream_name = f"{slugified}-kv-events"
     logger.info(f"Checking consumers for stream: {stream_name}")
 
-    nc = await nats.connect("nats://localhost:4222")
+    nc = await nats.connect(f"nats://localhost:{nats_port}")
     try:
         js = nc.jetstream()
         consumer_infos = await js.consumers_info(stream_name)
@@ -512,6 +524,8 @@ def _test_router_basic(
     num_requests: int,
     frontend_timeout: int = 120,
     store_backend: str = "etcd",
+    nats_port: int = 4222,
+    etcd_port: int = 2379,
 ):
     """Basic router test: start router, wait for workers and send concurrent requests via HTTP frontend.
 
@@ -538,7 +552,13 @@ def _test_router_basic(
         # Start KV router frontend
         logger.info(f"Starting KV router frontend on port {frontend_port}")
         kv_router = KVRouterProcess(
-            request, block_size, frontend_port, engine_workers.namespace, store_backend
+            request,
+            block_size,
+            frontend_port,
+            engine_workers.namespace,
+            store_backend,
+            nats_port=nats_port,
+            etcd_port=etcd_port,
         )
         kv_router.__enter__()
 
@@ -579,6 +599,8 @@ def _test_router_two_routers(
     test_payload: dict,
     num_requests: int,
     store_backend: str = "etcd",
+    nats_port: int = 4222,
+    etcd_port: int = 2379,
 ):
     """Test two KV routers with alternating requests and consumer lifecycle verification.
 
@@ -611,7 +633,13 @@ def _test_router_two_routers(
         for i, port in enumerate(router_ports):
             logger.info(f"Starting KV router frontend on port {port}")
             kv_router = KVRouterProcess(
-                request, block_size, port, engine_workers.namespace, store_backend
+                request,
+                block_size,
+                port,
+                engine_workers.namespace,
+                store_backend,
+                nats_port=nats_port,
+                etcd_port=etcd_port,
             )
             kv_router.__enter__()
             kv_routers.append(kv_router)
@@ -668,7 +696,7 @@ def _test_router_two_routers(
             logger.info(f"Checking consumers for stream: {stream_name}")
 
             # Connect to NATS and list consumers
-            nc = await nats.connect("nats://localhost:4222")
+            nc = await nats.connect(f"nats://localhost:{nats_port}")
             try:
                 js = nc.jetstream()
 
@@ -877,6 +905,8 @@ def _test_router_query_instance_id(
     frontend_port: int,
     test_payload: dict,
     store_backend: str = "etcd",
+    nats_port: int = 4222,
+    etcd_port: int = 2379,
 ):
     """Test query_instance_id annotation returns worker_instance_id and token_data without routing.
 
@@ -909,7 +939,13 @@ def _test_router_query_instance_id(
         # Start KV router (frontend)
         logger.info(f"Starting KV router frontend on port {frontend_port}")
         kv_router = KVRouterProcess(
-            request, block_size, frontend_port, engine_workers.namespace, store_backend
+            request,
+            block_size,
+            frontend_port,
+            engine_workers.namespace,
+            store_backend,
+            nats_port=nats_port,
+            etcd_port=etcd_port,
         )
         kv_router.__enter__()
 
@@ -1063,6 +1099,8 @@ def _test_router_overload_503(
     frontend_port: int,
     test_payload: dict,
     busy_threshold: float = 0.2,
+    nats_port: int = 4222,
+    etcd_port: int = 2379,
 ):
     """Test that KV router returns 503 when all workers are busy.
 
@@ -1104,8 +1142,16 @@ def _test_router_overload_503(
             str(frontend_port),
         ]
 
+        # Set environment variables for NATS and Etcd connections if provided
+        env = None
+        if nats_port is not None and etcd_port is not None:
+            env = os.environ.copy()
+            env["NATS_SERVER"] = f"nats://localhost:{nats_port}"
+            env["ETCD_ENDPOINTS"] = f"http://localhost:{etcd_port}"
+
         kv_router = ManagedProcess(
             command=command,
+            env=env,
             timeout=60,
             display_output=True,
             health_check_ports=[frontend_port],
@@ -1226,6 +1272,7 @@ def _test_router_indexers_sync(
     model_name: str,
     num_workers: int,
     store_backend: str = "etcd",
+    nats_port: int = 4222,
 ):
     """Test that two KV routers have synchronized indexer states after processing requests.
 
@@ -1363,7 +1410,7 @@ def _test_router_indexers_sync(
         snapshot_verified = False
         try:
             # Connect to NATS and check object store
-            nc = await nats.connect("nats://localhost:4222")
+            nc = await nats.connect(f"nats://localhost:{nats_port}")
             try:
                 js = nc.jetstream()
                 obj_store = await js.object_store(expected_bucket)
@@ -1473,7 +1520,8 @@ def _test_router_indexers_sync(
         slugified = component_subject.lower().replace(".", "-").replace("_", "-")
         stream_name = f"{slugified}-kv-events"
 
-        nc = await nats.connect("nats://localhost:4222")
+        nats_url = f"nats://localhost:{nats_port}"
+        nc = await nats.connect(nats_url)
         try:
             js = nc.jetstream()
             consumer_infos = await js.consumers_info(stream_name)
@@ -1502,6 +1550,8 @@ def _test_router_disagg_decisions(
     frontend_port: int,
     test_payload: dict,
     store_backend: str = "etcd",
+    nats_port: int = 4222,
+    etcd_port: int = 2379,
 ):
     """Validate KV cache prefix reuse in disaggregated prefill-decode setup via HTTP frontend.
 
@@ -1541,6 +1591,8 @@ def _test_router_disagg_decisions(
             decode_workers.namespace,
             store_backend,
             enforce_disagg=True,
+            nats_port=nats_port,
+            etcd_port=etcd_port,
         )
         kv_router.__enter__()
 
