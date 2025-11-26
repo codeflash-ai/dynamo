@@ -75,6 +75,9 @@ pub struct DistributedRuntime {
 
     // This hierarchy's own metrics registry
     metrics_registry: MetricsRegistry,
+
+    // Registry for /engine/* route callbacks
+    engine_routes: crate::engine_routes::EngineRouteRegistry,
 }
 
 impl MetricsHierarchy for DistributedRuntime {
@@ -198,6 +201,7 @@ impl DistributedRuntime {
             metrics_registry: crate::MetricsRegistry::new(),
             system_health,
             request_plane,
+            engine_routes: crate::engine_routes::EngineRouteRegistry::new(),
         };
 
         if let Some(nats_client_for_metrics) = nats_client_for_metrics {
@@ -317,6 +321,11 @@ impl DistributedRuntime {
     // TODO: Don't hand out pointers, instead provide system health related services.
     pub fn system_health(&self) -> Arc<parking_lot::Mutex<SystemHealth>> {
         self.system_health.clone()
+    }
+
+    /// Get the engine route registry for registering custom /engine/* routes
+    pub fn engine_routes(&self) -> &crate::engine_routes::EngineRouteRegistry {
+        &self.engine_routes
     }
 
     pub fn connection_id(&self) -> u64 {
