@@ -78,7 +78,7 @@ class DynamoFrontendProcess(ManagedProcess):
         env = os.environ.copy()
         env.pop("DYN_SYSTEM_PORT", None)
 
-        # Set dynamic ports
+        # pytest-xdist safe: workers are separate processes with isolated os.environ.
         env["DYN_HTTP_PORT"] = str(http_port)
         env["NATS_SERVER"] = f"nats://localhost:{nats_port}"
         env["ETCD_ENDPOINTS"] = f"http://localhost:{etcd_port}"
@@ -128,9 +128,9 @@ class MockWorkerProcess(ManagedProcess):
         env = os.environ.copy()
         env["DYN_LOG"] = "debug"
         env["DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS"] = '["generate"]'
-        env["DYN_SYSTEM_PORT"] = str(system_port)
 
-        # Set dynamic NATS and Etcd ports
+        # pytest-xdist safe: workers are separate processes with isolated os.environ.
+        env["DYN_SYSTEM_PORT"] = str(system_port)
         env["NATS_SERVER"] = f"nats://localhost:{nats_port}"
         env["ETCD_ENDPOINTS"] = f"http://localhost:{etcd_port}"
 
@@ -193,7 +193,7 @@ def _send_completion_request(
 @pytest.fixture(scope="function")
 def start_services(request, runtime_services):
     """Start frontend and worker processes for each test (for parallel execution)."""
-    from tests.utils.port_utils import allocate_free_port, release_ports
+    from tests.utils.port_utils import allocate_free_port, free_ports
 
     nats_process, etcd_process = runtime_services
 
@@ -215,7 +215,7 @@ def start_services(request, runtime_services):
                 yield frontend
     finally:
         # Release ports when test completes
-        release_ports([http_port, system_port])
+        free_ports([http_port, system_port])
         logger.info(f"Released ports - HTTP: {http_port}, System: {system_port}")
 
 
