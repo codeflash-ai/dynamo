@@ -9,12 +9,14 @@ import tempfile
 from typing import Optional
 
 import uvloop
+from prometheus_client import REGISTRY, CollectorRegistry, multiprocess
 from vllm.distributed.kv_events import ZmqEventPublisher
 from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
 
 from dynamo.common.config_dump import dump_config
+from dynamo.common.utils.prometheus import register_engine_metrics_callback
 from dynamo.llm import (
     ModelInput,
     ModelRuntimeConfig,
@@ -105,6 +107,89 @@ async def worker():
     logger.debug("Worker function completed, exiting...")
 
 
+def setup_metrics_collection(config: Config, generate_endpoint, logger):
+    """
+    Set up metrics collection for vLLM and LMCache metrics.
+
+    Background: How Metrics Are Registered
+    =======================================
+
+    When prometheus_client operates in multiprocess mode (PROMETHEUS_MULTIPROC_DIR set),
+    metrics are stored in TWO places:
+      1. In-memory: Metric objects registered to global REGISTRY
+      2. On-disk: Metric values written to .db files in PROMETHEUS_MULTIPROC_DIR
+
+    Component Registration:
+      - vLLM (vllm:*): Registers during engine init to REGISTRY + .db files
+      - LMCache (lmcache:*): Registers during connector init to REGISTRY + .db files
+      - Dynamo (dynamo_component:*): Registers to REGISTRY
+
+    The Challenge
+    =============
+
+    To collect metrics, we need MultiProcessCollector which reads from .db files.
+    However, adding it to REGISTRY can fail with "Duplicated timeseries" when:
+      - PROMETHEUS_MULTIPROC_DIR was set BEFORE process started (K8s deployments)
+      - Metrics are already in REGISTRY (in-memory)
+      - MultiProcessCollector tries to add same metrics from .db files
+
+    Solution: Dual-Registry Approach
+    =================================
+
+    Try A: Add MultiProcessCollector(REGISTRY)
+      - Success: Use single registry for all metrics
+      - Typical when Dynamo sets PROMETHEUS_MULTIPROC_DIR internally
+
+    Try B: If fails, create separate registry for multiprocess collection
+      - Register callbacks with BOTH registries:
+        - Global REGISTRY: in-memory metrics (vllm:*, dynamo_component:*)
+        - Multiproc registry: .db file metrics (lmcache:*, vllm:*)
+      - Some vLLM metrics may appear from both registries (harmless duplicates)
+      - Ensures all metrics are collected, especially lmcache:* from .db files
+    """
+    if config.engine_args.disable_log_stats is False:
+        if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
+            try:
+                # MultiProcessCollector reads metrics from .db files in PROMETHEUS_MULTIPROC_DIR
+                # Adding it to REGISTRY allows collecting both in-memory and .db file metrics
+                multiprocess.MultiProcessCollector(REGISTRY)
+                logger.debug("Added MultiProcessCollector to global REGISTRY")
+                register_engine_metrics_callback(
+                    endpoint=generate_endpoint,
+                    registry=REGISTRY,
+                    metric_prefix_filters=["vllm:", "lmcache:"],
+                )
+            except ValueError as e:
+                # Conflict: metrics already in REGISTRY, MultiProcessCollector tries to add same metrics from .db files
+                # Solution: Use separate registry that ONLY reads from .db files (no in-memory conflicts)
+                logger.debug(
+                    f"Could not add MultiProcessCollector to REGISTRY ({e}), using separate registry"
+                )
+                multiproc_registry = CollectorRegistry()
+                multiprocess.MultiProcessCollector(multiproc_registry)
+
+                # Register both registries to collect all metrics
+                # Global REGISTRY has in-memory metrics (vllm, dynamo_component)
+                register_engine_metrics_callback(
+                    endpoint=generate_endpoint,
+                    registry=REGISTRY,
+                    metric_prefix_filters=["vllm:", "dynamo_component:"],
+                )
+                # Multiproc registry has .db file metrics (lmcache, possibly vllm duplicates)
+                register_engine_metrics_callback(
+                    endpoint=generate_endpoint,
+                    registry=multiproc_registry,
+                    metric_prefix_filters=["vllm:", "lmcache:"],
+                )
+        else:
+            # No multiprocess mode
+            register_engine_metrics_callback(
+                endpoint=generate_endpoint,
+                registry=REGISTRY,
+                metric_prefix_filters=["vllm:", "lmcache:"],
+            )
+
+
 def setup_kv_event_publisher(
     config: Config,
     component,
@@ -175,7 +260,7 @@ def setup_kv_event_publisher(
 
 
 def setup_vllm_engine(config, stat_logger=None):
-    # Existing vLLM v0.11.0 bug: vllm/v1/metrics/prometheus.py:79 passes TemporaryDirectory object instead of
+    # Existing vLLM v0.11.0 bug: vllm/v1.metrics/prometheus.py:79 passes TemporaryDirectory object instead of
     # the .name string, causing a false error message when vLLM exits. Therefore, always set
     # PROMETHEUS_MULTIPROC_DIR first, and we'll do the path cleanup.
 
@@ -348,31 +433,7 @@ async def init_prefill(runtime: DistributedRuntime, config: Config):
     if kv_publishers:
         handler.kv_publishers = kv_publishers
 
-    if config.engine_args.disable_log_stats is False:
-        # vLLM v1 registers its metrics with 'vllm:' prefix
-        from prometheus_client import REGISTRY, multiprocess
-
-        from dynamo.common.utils.prometheus import register_engine_metrics_callback
-
-        # Option 1: Try adding MultiProcessCollector to the global REGISTRY
-        # This would make REGISTRY collect from both its registered metrics AND multiprocess files
-        if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
-            try:
-                # Add MultiProcessCollector to global REGISTRY
-                # This makes REGISTRY collect from .db files in addition to its own metrics
-                multiprocess.MultiProcessCollector(REGISTRY)
-                logger.info("Added MultiProcessCollector to global REGISTRY")
-            except ValueError as e:
-                # Might already be registered or directory issues
-                logger.warning(f"Could not add MultiProcessCollector to REGISTRY: {e}")
-
-        # Register callback with the global REGISTRY
-        # Now it should collect both its own metrics AND multiprocess metrics
-        register_engine_metrics_callback(
-            endpoint=generate_endpoint,
-            registry=REGISTRY,
-            metric_prefix_filters=["vllm:", "lmcache:"],
-        )
+    setup_metrics_collection(config, generate_endpoint, logger)
 
     # Register prefill model with ModelType.Prefill
     if not config.engine_args.data_parallel_rank:  # if rank is 0 or None then register
@@ -480,31 +541,7 @@ async def init(runtime: DistributedRuntime, config: Config):
     if kv_publishers:
         handler.kv_publishers = kv_publishers
 
-    if config.engine_args.disable_log_stats is False:
-        # vLLM v1 registers its metrics with 'vllm:' prefix
-        from prometheus_client import REGISTRY, multiprocess
-
-        from dynamo.common.utils.prometheus import register_engine_metrics_callback
-
-        # Option 1: Try adding MultiProcessCollector to the global REGISTRY
-        # This would make REGISTRY collect from both its registered metrics AND multiprocess files
-        if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
-            try:
-                # Add MultiProcessCollector to global REGISTRY
-                # This makes REGISTRY collect from .db files in addition to its own metrics
-                multiprocess.MultiProcessCollector(REGISTRY)
-                logger.info("Added MultiProcessCollector to global REGISTRY")
-            except ValueError as e:
-                # Might already be registered or directory issues
-                logger.warning(f"Could not add MultiProcessCollector to REGISTRY: {e}")
-
-        # Register callback with the global REGISTRY
-        # Now it should collect both its own metrics AND multiprocess metrics
-        register_engine_metrics_callback(
-            endpoint=generate_endpoint,
-            registry=REGISTRY,
-            metric_prefix_filters=["vllm:", "lmcache:"],
-        )
+    setup_metrics_collection(config, generate_endpoint, logger)
 
     if not config.engine_args.data_parallel_rank:  # if rank is 0 or None then register
         await register_vllm_model(
