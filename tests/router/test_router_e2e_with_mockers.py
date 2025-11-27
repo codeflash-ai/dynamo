@@ -36,18 +36,18 @@ Usage Examples:
 
 Port Allocation:
 ----------------
-Tests use static port allocation based on test name and parametrization:
-    - Base port: 9100
-    - Each test has unique offset (e.g., test_mocker_kv_router=0, test_mocker_two_kv_router=100)
-    - Parametrization adds offset (etcd=0, file=50)
-    - Example: test_mocker_two_kv_router[etcd] uses port 9200, [file] uses port 9250
+Tests use dynamic port allocation with file-based locking to prevent race conditions:
+    - Starting port: 8100 (for frontend services)
+    - Ports are dynamically allocated using allocate_free_port() and allocate_free_ports()
+    - File-based locking ensures no conflicts between parallel test workers
+    - Allocated ports are tracked in a registry file with automatic cleanup of stale allocations
 
 This ensures no port conflicts when running tests in parallel.
 
 Test Requirements:
 ------------------
 - No GPU required (uses mocker engines with speedup_ratio)
-- Requires NATS and Etcd (provided by runtime_services_session fixture)
+- Requires NATS and Etcd (provided by runtime_services fixture)
 - Tokenizers must be downloaded (predownload_tokenizers fixture)
 - Model: Uses ROUTER_MODEL_NAME from tests.utils.constants
 
@@ -540,9 +540,10 @@ def test_indexers_sync(
     This test verifies that both routers converge to the same internal state.
     Tests with both etcd and file storage backends.
 
-    Uses runtime_services_session (session-scoped, shared NATS/Etcd) instead of
-    runtime_services (function-scoped) because this test creates two KvPushRouter
-    objects that need to share NATS streams for snapshot synchronization.
+    Uses runtime_services (function-scoped) to provide isolated NATS/Etcd instances
+    with dynamically allocated ports for parallel test safety. The two KvPushRouter
+    objects created in this test share the same NATS/Etcd instances for snapshot
+    synchronization within the test scope.
     """
     nats_process, etcd_process = runtime_services
 
